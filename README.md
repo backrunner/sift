@@ -18,7 +18,13 @@
 [![Swift 6](https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white)](apps/ios/Package.swift)
 [![License](https://img.shields.io/badge/code-Apache--2.0-blue)](LICENSE)
 [![Brand](https://img.shields.io/badge/name%20%26%20icon-All%20rights%20reserved-8A2BE2)](TRADEMARKS.md)
-[![i18n](https://img.shields.io/badge/i18n-zh%20%C2%B7%20en%20%C2%B7%20ja-2ea44f)](docs/TAXONOMY.md)
+[![i18n](https://img.shields.io/badge/i18n-zh%20%7C%20en%20%7C%20ja-2ea44f)](docs/TAXONOMY.md)
+
+<p>
+  <a href="https://sift.alkinum.com"><strong>Website</strong></a> |
+  <a href="https://apps.apple.com/app/id6788805739"><strong>Download on the App Store</strong></a> |
+  <a href="docs/TAXONOMY.md">Taxonomy</a>
+</p>
 
 </div>
 
@@ -30,8 +36,9 @@ send message contents to a server. If users choose to help improve future
 models, they can submit a sanitized sample, then review, export, or erase every
 remote contribution from inside the app.
 
-> Status: pre-release. The app is not on the App Store yet, and the project does
-> not preserve backward compatibility while the product is still taking shape.
+> Sift is available on the [App Store](https://apps.apple.com/app/id6788805739)
+> and documented at [sift.alkinum.com](https://sift.alkinum.com). Training
+> pipelines and internal model schemas continue to evolve across releases.
 
 ## What Makes It Different
 
