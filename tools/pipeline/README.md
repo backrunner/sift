@@ -88,8 +88,58 @@ current 53-label contract and is isolated at the Sift 1.4 channel
 earlier must never receive the expanded label contract.
 
 Tool requirements per stage: `swift` (fetch-public, train-classic), `pnpm`
-(fetch-remote), `uv` (prune, train-transformer, and curate when the model filter
-is enabled). The orchestrator itself is stdlib-only Python 3.10+.
+(fetch-remote), `uv` or system Python with `--runner python` (prune,
+train-transformer, distill-transformer, export-transformer, train-pii,
+export-pii, and curate when the model filter is enabled). The orchestrator
+itself is stdlib-only Python 3.10+.
+
+## Google Colab GPU workflow
+
+macOS-only stages (`fetch-public`, `train-classic`, `quantize-transformer`,
+Swift tests, device benchmarks, and offline Ed25519 signing) stay on Mac.
+GPU-heavy stages (`curate`, `augment`, `prune`, `train-transformer`,
+`distill-transformer`, `finetune`, `train-pii`) run on Google Colab via
+`tools/pipeline/colab/sift_training_colab.ipynb` or CLI:
+
+1. **Prepare & pack on Mac** (CloudKit/local `cloudkit-*` files are excluded by
+   default unless `--include-private-remote` is passed):
+
+   ```bash
+   pnpm pipeline -- fetch-public
+   pnpm pipeline -- colab-pack --bundle build/pipeline/sift-colab-input.tar.gz
+   ```
+
+2. **Train on Google Colab** (mount Google Drive as `--work-dir` so checkpoints
+   and epoch states survive disconnects; `setup_colab.py` preserves Colab's
+   preinstalled CUDA PyTorch wheel, and `--skip-export` is the default inside
+   Colab unless `--export-coreml` is explicitly passed):
+
+   ```bash
+   python3 tools/pipeline/colab/setup_colab.py
+   python3 tools/pipeline/sift_pipeline.py colab-unpack \
+     --work-dir /content/drive/MyDrive/SiftTraining/run-1 \
+     --bundle /content/drive/MyDrive/SiftTraining/sift-colab-input.tar.gz
+   python3 tools/pipeline/sift_pipeline.py colab-all \
+     --runner python --work-dir /content/drive/MyDrive/SiftTraining/run-1 \
+     --amp auto --auto-resume --version-transformer signal-v5-colab-r1
+   python3 tools/pipeline/sift_pipeline.py colab-export-bundle \
+     --work-dir /content/drive/MyDrive/SiftTraining/run-1 \
+     --bundle /content/drive/MyDrive/SiftTraining/run-1/sift-colab-output.tar.gz
+   ```
+
+   For PII training on Colab, run `train-pii --runner python --work-dir ... --amp auto --skip-export`.
+
+3. **Import, export Core ML, quantize & verify on Mac**:
+
+   ```bash
+   pnpm pipeline -- colab-import --bundle ~/Downloads/sift-colab-output.tar.gz --force
+   pnpm pipeline -- export-transformer \
+     --version-transformer signal-v5-colab-r1 --release-sequence 9 --minimum-app-build 35
+   pnpm pipeline -- quantize-transformer \
+     --version-transformer signal-v5-colab-r1 --release-sequence 9 --minimum-app-build 35
+   # If PII was also trained on Colab:
+   pnpm pipeline -- export-pii --pii-version pii-boundary-v9 --install-ios
+   ```
 
 ## Stable release gate
 

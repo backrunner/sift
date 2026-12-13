@@ -523,6 +523,49 @@ identifiers, and campaign references are clean negatives. Runtime also rejects
 model CODE detections without explicit verification/OTP context.
 `BuiltinModels.lock.json` pins v8 in the verified built-in archive.
 
+### 2.8 Google Colab GPU Training Workflow
+
+To offload GPU-intensive Transformer (`curate` / `augment` / `prune` /
+`train-transformer` / `distill-transformer` / `finetune`) or PII (`train-pii`)
+training to Google Colab (T4 / L4 / A100) while keeping macOS-only steps
+(`fetch-public`, `train-classic`, Core ML quantization/runtime evaluation,
+Swift artifact tests, and offline Ed25519 signing) local:
+
+1. **Pack on Mac** into a SHA-256 verified archive:
+
+   ```bash
+   pnpm pipeline -- fetch-public
+   pnpm pipeline -- colab-pack --bundle build/pipeline/sift-colab-input.tar.gz
+   # Add --include-private-remote only when explicitly training on sanitized
+   # CloudKit exports stored in private Google Drive.
+   ```
+
+2. **Run on Colab** using `tools/pipeline/colab/sift_training_colab.ipynb` (or
+   `tools/pipeline/colab/setup_colab.py` + `sift_pipeline.py colab-all`).
+   - `setup_colab.py` installs `tools/pipeline/colab/requirements-colab.txt` with
+     `--upgrade-strategy only-if-needed` so Colab's preinstalled CUDA PyTorch
+     is preserved.
+   - Inside Colab, `sift_pipeline.py` automatically uses `--runner python` and
+     defaults to `--skip-export` (PyTorch checkpoints only; pass
+     `--export-coreml` + `setup_colab.py --with-coreml` to opt into Core ML
+     export on Colab).
+   - Pass `--work-dir /content/drive/MyDrive/SiftTraining/<run> --amp auto
+     --auto-resume` to enable mixed precision (`bf16` on L4/A100, `fp16` on T4)
+     and atomic epoch-boundary resume (`training-state.pt` / `distill-state.pt`)
+     across Colab disconnects.
+
+3. **Import and finish on Mac**:
+
+   ```bash
+   pnpm pipeline -- colab-import --bundle ~/Downloads/sift-colab-output.tar.gz --force
+   pnpm pipeline -- export-transformer \
+     --version-transformer <NEW_VERSION> --release-sequence 9 --minimum-app-build 35
+   pnpm pipeline -- quantize-transformer \
+     --version-transformer <NEW_VERSION> --release-sequence 9 --minimum-app-build 35
+   # Or for a Colab-trained PII checkpoint:
+   pnpm pipeline -- export-pii --pii-version <NEW_PII_VERSION> --install-ios
+   ```
+
 ## 3. Multilingual Strategy Decision
 
 **Decision: use one multilingual model, not per-language models.**
