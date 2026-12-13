@@ -25,13 +25,16 @@ from pathlib import Path
 
 from model_contract import MODEL_ABI_V1, model_labels
 from train_mmbert import (
+    autocast_context,
     directory_sha256,
     evaluate_model,
     export_coreml,
     file_sha256,
     load_rows,
     make_collate,
+    make_grad_scaler,
     remote_artifacts,
+    resolve_amp_config,
     stratified_split,
     TextDataset,
     tokenizer_kind,
@@ -74,6 +77,9 @@ class Arguments:
     skip_export: bool
     max_rows: int | None
     seed: int
+    amp: str = "off"
+    training_state: Path | None = None
+    resume_training_state: Path | None = None
 
 
 def locate_repo_root() -> Path:
@@ -128,12 +134,22 @@ def parse_arguments() -> Arguments:
     parser.add_argument("--minimum-app-build", type=int, default=1)
     parser.add_argument("--maximum-app-build", type=int, default=2_147_483_647)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    parser.add_argument(
+        "--amp",
+        choices=["off", "auto", "bf16", "fp16"],
+        default="off",
+        help="CUDA mixed precision (auto selects bf16 on Ampere+ or fp16 on T4; off keeps FP32)",
+    )
     parser.add_argument("--test-input", type=Path, default=None)
     parser.add_argument("--save-checkpoint", default="auto", help="'auto' = <out>/checkpoint, 'off' disables saving")
     parser.add_argument("--skip-export", action="store_true", help="skip Core ML/tokenizer/manifest export")
+    parser.add_argument("--training-state", type=Path, default=None, help="atomic epoch-boundary resumable distillation state")
+    parser.add_argument("--resume-training-state", type=Path, default=None, help="resume distillation from a saved epoch-boundary state")
     parser.add_argument("--max-rows", type=int, default=None, help="debug/smoke: cap input rows")
     parser.add_argument("--seed", type=int, default=42)
     raw = parser.parse_args()
+    if raw.resume_training_state and not raw.training_state:
+        parser.error("--resume-training-state requires --training-state")
     if raw.temperature < 1.0:
         parser.error("--temperature must be at least 1")
     if not 0.0 <= raw.distill_alpha <= 1.0:
@@ -175,6 +191,9 @@ def parse_arguments() -> Arguments:
         skip_export=raw.skip_export,
         max_rows=raw.max_rows,
         seed=raw.seed,
+        amp=raw.amp,
+        training_state=(raw.training_state.expanduser().resolve() if raw.training_state else None),
+        resume_training_state=(raw.resume_training_state.expanduser().resolve() if raw.resume_training_state else None),
     )
 
 
@@ -318,6 +337,7 @@ def train_student(
     import torch
     from torch.utils.data import DataLoader
     from transformers import get_linear_schedule_with_warmup
+    from training_progress import frozen_sha256, load_state, save_state
 
     generator = torch.Generator()
     generator.manual_seed(arguments.seed)
@@ -331,6 +351,14 @@ def train_student(
     student.to(device).train()
     teacher.to(device).eval()
     teacher.requires_grad_(False)
+    amp_name, amp_dtype, use_scaler = resolve_amp_config(getattr(arguments, "amp", "off"), device)
+    scaler = make_grad_scaler(use_scaler)
+    if amp_dtype is not None and str(device).split(":")[0] == "cuda":
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+        print(f"mixed precision: {amp_name} (grad_scaler={use_scaler})")
     trainable_parameters = [parameter for parameter in student.parameters() if parameter.requires_grad]
     if not trainable_parameters:
         raise SystemExit("error: no trainable student parameters remain")
@@ -338,39 +366,107 @@ def train_student(
     total_steps = max(len(loader) * arguments.num_epochs, 1)
     warmup_steps = int(total_steps * arguments.warmup_ratio)
     scheduler = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    state_path = getattr(arguments, "training_state", None)
+    resume_path = getattr(arguments, "resume_training_state", None)
+    contract = None
+    if state_path or resume_path:
+        contract = {
+            "kind": "distillation",
+            "arguments": {
+                "num_epochs": arguments.num_epochs,
+                "batch_size": arguments.batch_size,
+                "learning_rate": arguments.learning_rate,
+                "weight_decay": arguments.weight_decay,
+                "warmup_ratio": arguments.warmup_ratio,
+                "label_smoothing": arguments.label_smoothing,
+                "boundary_loss_weight": arguments.boundary_loss_weight,
+                "temperature": arguments.temperature,
+                "distill_alpha": arguments.distill_alpha,
+                "truncate_layers": arguments.truncate_layers,
+                "max_length": arguments.max_length,
+                "seed": arguments.seed,
+                "amp": getattr(arguments, "amp", "off"),
+            },
+            "labels": label_to_id,
+            "trainingSHA256": file_sha256(arguments.input),
+            "teacherSHA256": directory_sha256(arguments.teacher_checkpoint),
+            "frozenWeightsSHA256": frozen_sha256(student),
+            "trainableShapes": {n: list(p.shape) for n, p in student.named_parameters() if p.requires_grad},
+            "device": device,
+        }
     losses: list[dict] = []
+    start_epoch = 0
     step = 0
-    for epoch in range(arguments.num_epochs):
+    if resume_path:
+        restored = load_state(resume_path, student, optimizer, scheduler, generator, contract, device)
+        if restored.get("completed"):
+            raise ValueError("distillation state already completed; start a new output directory or skip training")
+        start_epoch = int(restored["nextEpoch"])
+        step = int(restored["step"])
+        losses = list(restored["losses"])
+        if scaler is not None and restored.get("gradScaler"):
+            scaler.load_state_dict(restored["gradScaler"])
+        print(f"exact distillation resume: next epoch {start_epoch + 1}, completed steps {step}")
+    for epoch in range(start_epoch, arguments.num_epochs):
+        student.train()
         for batch in loader:
             step += 1
             batch = {key: value.to(device) for key, value in batch.items()}
             labels = batch.pop("labels")
             loss_weights = batch.pop("loss_weights")
             optimizer.zero_grad(set_to_none=True)
-            with torch.no_grad():
-                teacher_logits = teacher(**batch).logits
-            student_logits = student(**batch).logits
-            losses_per_row = distillation_loss(
-                student_logits,
-                teacher_logits,
-                labels,
-                arguments.temperature,
-                arguments.distill_alpha,
-                arguments.label_smoothing,
-            )
-            loss = (losses_per_row * loss_weights).sum() / loss_weights.sum()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable_parameters, 1.0)
-            optimizer.step()
-            scheduler.step()
+            with autocast_context(device, amp_dtype):
+                with torch.no_grad():
+                    teacher_logits = teacher(**batch).logits
+                student_logits = student(**batch).logits
+                losses_per_row = distillation_loss(
+                    student_logits,
+                    teacher_logits,
+                    labels,
+                    arguments.temperature,
+                    arguments.distill_alpha,
+                    arguments.label_smoothing,
+                )
+                loss = (losses_per_row * loss_weights).sum() / loss_weights.sum()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable_parameters, 1.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale_before:
+                    scheduler.step()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_parameters, 1.0)
+                optimizer.step()
+                scheduler.step()
             if step == 1 or step % 25 == 0 or step == total_steps:
                 point = {
                     "step": step,
                     "epoch": epoch + 1,
-                    "loss": float(loss.detach().cpu()),
+                    "loss": float(loss.detach().float().cpu()),
                 }
                 losses.append(point)
                 print(f"step {step}/{total_steps} epoch {epoch + 1}/{arguments.num_epochs} loss {point['loss']:.4f}")
+        if state_path:
+            save_state(
+                state_path,
+                student,
+                optimizer,
+                scheduler,
+                generator,
+                contract,
+                {
+                    "nextEpoch": epoch + 1,
+                    "step": step,
+                    "losses": losses,
+                    "gradScaler": scaler.state_dict() if scaler is not None else None,
+                    "completed": (epoch + 1) >= arguments.num_epochs,
+                },
+                device,
+            )
     return losses
 
 
@@ -501,10 +597,16 @@ def main() -> None:
         tokenizer.save_pretrained(checkpoint_dir)
         print(f"checkpoint: {checkpoint_dir}")
 
+    trained_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     summary = {
         "schemaVersion": 1,
         "version": arguments.version,
+        "trainedAt": trained_at,
         "algorithm": "teacher-student-distillation",
+        "backbone": arguments.backbone,
+        "languages": arguments.languages,
+        "maxSequenceLength": arguments.max_length,
+        "mixedPrecision": arguments.amp,
         "teacherCheckpointSHA256": directory_sha256(arguments.teacher_checkpoint),
         "taxonomySHA256": file_sha256(taxonomy_path),
         "teacherLayers": teacher_layer_count,
@@ -580,7 +682,7 @@ def main() -> None:
         },
         "validationMetrics": runtime_validation_metrics(test_accuracy),
         "version": arguments.version,
-        "trainedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "trainedAt": trained_at,
         "algorithm": "teacher-student-distillation",
         "backbone": arguments.backbone,
         "languages": arguments.languages,

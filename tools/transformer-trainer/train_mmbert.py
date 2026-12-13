@@ -18,6 +18,7 @@ The Core ML model takes `input_ids` / `attention_mask` int32 tensors of shape
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -141,6 +142,7 @@ class Arguments:
     scene_contrastive_spec: Path | None = None
     scene_contrastive_weight: float = 0.
     scene_contrastive_temperature: float = .1
+    amp: str = "off"
 
 
 def parse_arguments() -> Arguments:
@@ -238,6 +240,12 @@ def parse_arguments() -> Arguments:
     parser.add_argument("--minimum-app-build", type=int, default=1)
     parser.add_argument("--maximum-app-build", type=int, default=2_147_483_647)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    parser.add_argument(
+        "--amp",
+        choices=["off", "auto", "bf16", "fp16"],
+        default="off",
+        help="CUDA mixed precision (auto selects bf16 on Ampere+ or fp16 on T4; off keeps FP32)",
+    )
     parser.add_argument("--resume-from", type=Path, default=None,
                         help="initialize weights from checkpoint; optimizer moments and LR schedule restart")
     parser.add_argument("--save-checkpoint", default="auto", help="'auto' = <out>/checkpoint, 'off' disables saving")
@@ -302,6 +310,8 @@ def parse_arguments() -> Arguments:
         parser.error('SAM rho must be finite and nonnegative')
     if raw.sam_rho and (not raw.skip_export or raw.rdrop_alpha or raw.install_ios):
         parser.error('SAM is research-only and requires --skip-export and no R-Drop')
+    if raw.sam_rho and raw.amp != "off":
+        parser.error('SAM cannot combine with --amp mixed precision')
     if raw.epoch_retention != 'all' and (not raw.save_epoch_parameters or not raw.early_stopping_patience):
         parser.error('compact epoch retention requires saved parameters and development selection')
     if raw.loss_tail_epochs or raw.loss_tail_max_epochs:
@@ -336,8 +346,8 @@ def parse_arguments() -> Arguments:
         parser.error('joint convergence requires full-gradient probes and development convergence monitoring')
     if raw.convergence_patience and (not raw.validation_input or not raw.early_stopping_patience):
         parser.error('convergence monitoring requires explicit validation and epoch selection')
-    if raw.resume_training_state and (not raw.training_state or not raw.resume_from):
-        parser.error('state resume requires --resume-from and --training-state output')
+    if raw.resume_training_state and not raw.training_state:
+        parser.error('state resume requires --training-state output')
     if raw.extend_training_state and (not raw.resume_from or not raw.training_state or
             not raw.loss_tail_epochs or not raw.skip_export or raw.install_ios):
         parser.error('state extension requires original --resume-from, saved state, bounded loss-tail and research-only --skip-export')
@@ -488,6 +498,7 @@ def parse_arguments() -> Arguments:
         loss_tail_epochs=raw.loss_tail_epochs,loss_tail_max_epochs=raw.loss_tail_max_epochs,
         loss_tail_lr_ratio=raw.loss_tail_lr_ratio,loss_tail_patience=raw.loss_tail_patience,
         preserve_label_mass_from=raw.preserve_label_mass_from,
+        amp=raw.amp,
     )
 
 
@@ -656,6 +667,49 @@ def describe_device(device: str) -> str:
     return "cpu"
 
 
+def resolve_amp_config(requested: str, device: str):
+    """Resolve mixed-precision dtype and GradScaler flag for the active device."""
+    import torch
+
+    if requested == "off":
+        return "off", None, False
+    is_cuda = str(device).split(":")[0] == "cuda"
+    if not is_cuda:
+        if requested == "auto":
+            return "off", None, False
+        raise SystemExit(f"error: --amp {requested} requires a CUDA device (active device: {device})")
+    bf16_supported = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+    if requested == "auto":
+        if bf16_supported:
+            return "bf16", torch.bfloat16, False
+        return "fp16", torch.float16, True
+    if requested == "bf16":
+        if not bf16_supported:
+            raise SystemExit("error: --amp bf16 requested on a GPU without bfloat16 support; use --amp fp16 or --amp auto")
+        return "bf16", torch.bfloat16, False
+    if requested == "fp16":
+        return "fp16", torch.float16, True
+    raise SystemExit(f"error: unsupported --amp mode: {requested}")
+
+
+def make_grad_scaler(enabled: bool):
+    import torch
+
+    if not enabled:
+        return None
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return torch.cuda.amp.GradScaler(enabled=True)
+
+
+def autocast_context(device: str, amp_dtype):
+    import torch
+
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=str(device).split(":")[0], dtype=amp_dtype)
+
+
 class TextDataset:
     def __init__(self, rows: list[dict[str, str]], label_to_id: dict[str, int]):
         self.rows = rows
@@ -796,6 +850,14 @@ def train_model(
             generator=generator,
         )
     model.to(device)
+    amp_name, amp_dtype, use_scaler = resolve_amp_config(getattr(arguments, "amp", "off"), device)
+    scaler = make_grad_scaler(use_scaler)
+    if amp_dtype is not None and str(device).split(":")[0] == "cuda":
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+        print(f"mixed precision: {amp_name} (grad_scaler={use_scaler})")
     from training_backend import enable_frozen_boundary_input_gradient
     backend_guard = enable_frozen_boundary_input_gradient(model, device)
     model.train()
@@ -859,6 +921,7 @@ def train_model(
     peak_rates=[]
     first_rates=[]
     if optimization_summary is not None:
+        optimization_summary['mixedPrecision'] = amp_name
         optimization_summary['sceneContrastive']=scene_report
         optimization_summary['frozenBoundaryInputGradient'] = backend_guard
         optimization_summary['labelMassPreservation'] = mass_report
@@ -930,8 +993,8 @@ def train_model(
             'replay_agreement_all_rows','replay_hard_label_mode','parameter_anchor_weight','diagnostic_best_fallback','save_epoch_parameters',
             'loss_tail_epochs','loss_tail_max_epochs','loss_tail_lr_ratio','loss_tail_patience',
             'multilingual_mode','translation_consistency_weight','sam_rho','epoch_retention',
-            'scene_contrastive_weight','scene_contrastive_temperature')
-        contract={'arguments':{k:getattr(arguments,k,None) for k in fields},'labels':label_to_id,
+            'scene_contrastive_weight','scene_contrastive_temperature','amp')
+        contract={'arguments':{k:getattr(arguments,k,'off' if k=='amp' else None) for k in fields},'labels':label_to_id,
             'labelMassPreservation': mass_report,
             'multilingualViews': multilingual_report,
             'plan':plan,'trainingSHA256':file_sha256(arguments.input),
@@ -962,6 +1025,8 @@ def train_model(
             probe_history=restored['gradientProbeHistory']
             training_plateau.history=restored['trainingPlateauHistory']
             probe_status=probe_history[-1]['plateauStatus']
+        if scaler is not None and restored.get('gradScaler'):
+            scaler.load_state_dict(restored['gradScaler'])
         print(f'exact state resume: next epoch {start_epoch+1}, completed updates {step}')
     else:
         if extension_path:
@@ -999,66 +1064,72 @@ def train_model(
             view_batch, pair_mask = pop_view_batch(batch)
             scene_group=batch.pop('scene_group',None)
             from scene_contrastive import forward_features,scene_loss
-            output,scene_features=forward_features(model,batch,scene_group is not None)
-            spam_loss=spam_binary_loss(output.logits,labels,spam_id,spam_positive_weight) if spam_weight else None
-            action_loss = action_cross_entropy(model.classifier,labels) if action_weight else None
-            if replay_teacher is None:
-                losses_per_row = loss_fn(output.logits, labels)
-            else:
-                from replay_distillation import correction_loss_weights, replay_distillation_loss
-
-                with torch.no_grad():
-                    teacher_logits = replay_teacher(**batch).logits
-                loss_weights = correction_loss_weights(
-                    loss_weights, correction_mask, arguments.replay_new_loss_weight
-                )
-                losses_per_row = replay_distillation_loss(
-                    output.logits, teacher_logits, labels, correction_mask,
-                    arguments.replay_alpha, arguments.replay_temperature,
-                    arguments.label_smoothing,
-                    only_correct_teacher=arguments.replay_only_correct_teacher,
-                    agreement_all_rows=getattr(arguments,'replay_agreement_all_rows',False),
-                    hard_label_mode=getattr(arguments,'replay_hard_label_mode','mixed'),
-                    focal_gamma=getattr(arguments,'focal_gamma',0.),
-                )
-            if rdrop_alpha:
-                second = model(**batch)
-                if spam_weight:
-                    spam_loss=.5*(spam_loss+spam_binary_loss(second.logits,labels,spam_id,spam_positive_weight))
+            with autocast_context(device, amp_dtype):
+                output,scene_features=forward_features(model,batch,scene_group is not None)
+                spam_loss=spam_binary_loss(output.logits,labels,spam_id,spam_positive_weight) if spam_weight else None
+                action_loss = action_cross_entropy(model.classifier,labels) if action_weight else None
                 if replay_teacher is None:
-                    second_loss = loss_fn(second.logits, labels)
+                    losses_per_row = loss_fn(output.logits, labels)
                 else:
-                    second_loss = replay_distillation_loss(
-                        second.logits, teacher_logits, labels, correction_mask,
+                    from replay_distillation import correction_loss_weights, replay_distillation_loss
+
+                    with torch.no_grad():
+                        teacher_logits = replay_teacher(**batch).logits
+                    loss_weights = correction_loss_weights(
+                        loss_weights, correction_mask, arguments.replay_new_loss_weight
+                    )
+                    losses_per_row = replay_distillation_loss(
+                        output.logits, teacher_logits, labels, correction_mask,
                         arguments.replay_alpha, arguments.replay_temperature,
                         arguments.label_smoothing,
                         only_correct_teacher=arguments.replay_only_correct_teacher,
                         agreement_all_rows=getattr(arguments,'replay_agreement_all_rows',False),
                         hard_label_mode=getattr(arguments,'replay_hard_label_mode','mixed'),
-                        focal_gamma=getattr(arguments,'focal_gamma',0.))
-                losses_per_row = .5*(losses_per_row+second_loss) + rdrop_alpha*symmetric_kl(output.logits,second.logits)
+                        focal_gamma=getattr(arguments,'focal_gamma',0.),
+                    )
+                if rdrop_alpha:
+                    second = model(**batch)
+                    if spam_weight:
+                        spam_loss=.5*(spam_loss+spam_binary_loss(second.logits,labels,spam_id,spam_positive_weight))
+                    if replay_teacher is None:
+                        second_loss = loss_fn(second.logits, labels)
+                    else:
+                        second_loss = replay_distillation_loss(
+                            second.logits, teacher_logits, labels, correction_mask,
+                            arguments.replay_alpha, arguments.replay_temperature,
+                            arguments.label_smoothing,
+                            only_correct_teacher=arguments.replay_only_correct_teacher,
+                            agreement_all_rows=getattr(arguments,'replay_agreement_all_rows',False),
+                            hard_label_mode=getattr(arguments,'replay_hard_label_mode','mixed'),
+                            focal_gamma=getattr(arguments,'focal_gamma',0.))
+                    losses_per_row = .5*(losses_per_row+second_loss) + rdrop_alpha*symmetric_kl(output.logits,second.logits)
+                    if action_weight:
+                        action_loss = .5*(action_loss+action_cross_entropy(model.classifier,labels))
                 if action_weight:
-                    action_loss = .5*(action_loss+action_cross_entropy(model.classifier,labels))
-            if action_weight:
-                losses_per_row = losses_per_row + action_weight*action_loss
-            if spam_weight:
-                losses_per_row=losses_per_row+spam_weight*spam_loss
-            if view_batch is not None:
-                from multilingual_views import paired_loss
-                view_logits = model(**view_batch).logits
-                with torch.no_grad(): view_teacher = replay_teacher(**view_batch).logits
-                losses_per_row = paired_loss(output.logits, view_logits, teacher_logits, view_teacher,
-                    labels, correction_mask, pair_mask, arguments)
-            if scene_group is not None:
-                losses_per_row=losses_per_row+arguments.scene_contrastive_weight*scene_loss(
-                    scene_features,labels,scene_group,arguments.scene_contrastive_temperature)
-            weighted_sum = (losses_per_row * loss_weights).sum()
-            epoch_loss+=weighted_sum.detach();epoch_weight+=loss_weights.sum().detach()
-            accumulated_weight += loss_weights.sum().detach()
-            accumulated_loss += weighted_sum.detach()
-            weighted_sum.backward()
+                    losses_per_row = losses_per_row + action_weight*action_loss
+                if spam_weight:
+                    losses_per_row=losses_per_row+spam_weight*spam_loss
+                if view_batch is not None:
+                    from multilingual_views import paired_loss
+                    view_logits = model(**view_batch).logits
+                    with torch.no_grad(): view_teacher = replay_teacher(**view_batch).logits
+                    losses_per_row = paired_loss(output.logits, view_logits, teacher_logits, view_teacher,
+                        labels, correction_mask, pair_mask, arguments)
+                if scene_group is not None:
+                    losses_per_row=losses_per_row+arguments.scene_contrastive_weight*scene_loss(
+                        scene_features,labels,scene_group,arguments.scene_contrastive_temperature)
+                weighted_sum = (losses_per_row * loss_weights).sum()
+            epoch_loss+=weighted_sum.detach().float();epoch_weight+=loss_weights.sum().detach().float()
+            accumulated_weight += loss_weights.sum().detach().float()
+            accumulated_loss += weighted_sum.detach().float()
+            if scaler is not None:
+                scaler.scale(weighted_sum).backward()
+            else:
+                weighted_sum.backward()
             if (batch_index+1)%accumulation != 0 and batch_index+1 != len(loader):
                 continue
+            if scaler is not None:
+                scaler.unscale_(optimizer)
             # Normalize once by actual row weights, including an uneven final
             # microbatch. Averaging microbatch means would overweight its tail.
             for parameter in trainable_parameters:
@@ -1099,18 +1170,29 @@ def train_model(
                 # gradients reach clipping and the single AdamW/scheduler step.
                 sam_batches.clear()
             step += 1
-            norm=torch.nn.utils.clip_grad_norm_(trainable_parameters,max_norm,error_if_nonfinite=True)
-            norms.append(float(norm.detach().cpu()))
+            norm=torch.nn.utils.clip_grad_norm_(trainable_parameters,max_norm,error_if_nonfinite=(scaler is None))
+            norm_value = float(norm.detach().cpu())
+            if math.isfinite(norm_value):
+                norms.append(norm_value)
             used_rates=[group['lr'] for group in optimizer.param_groups]
             if not first_rates:first_rates=list(used_rates)
             peak_rates=[max(a,b) for a,b in zip(peak_rates,used_rates)] if peak_rates else list(used_rates)
-            optimizer.step()
-            if locked_classifier_rows:
-                restore_locked_classifier_rows(locked_classifier_rows)
-            scheduler.step()
+            if scaler is not None:
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if locked_classifier_rows:
+                    restore_locked_classifier_rows(locked_classifier_rows)
+                if scaler.get_scale() >= scale_before:
+                    scheduler.step()
+            else:
+                optimizer.step()
+                if locked_classifier_rows:
+                    restore_locked_classifier_rows(locked_classifier_rows)
+                scheduler.step()
             if step == 1 or step % 25 == 0 or step == total_steps:
                 point = {"step": step, "epoch": epoch + 1, "loss": float(loss.detach().cpu()),
-                    'learningRates':used_rates,'gradientNorm':norms[-1]}
+                    'learningRates':used_rates,'gradientNorm':norm_value}
                 if sam_rho:
                     point.update(samAscentGradientNorm=ascent_norm,
                         samPerturbedObjective=float(second_loss.cpu()))
@@ -1219,6 +1301,7 @@ def train_model(
                  'gradientProbeHistory':probe_history,
                  'trainingPlateauHistory':training_plateau.history if training_plateau else None,
                  'scheduleExtension':extension_report,
+                 'gradScaler':scaler.state_dict() if scaler is not None else None,
                  'stopReason':stop_reason or ('max_updates' if step>=total_steps else None)},device)
         if getattr(arguments,'save_epoch_parameters',False) and getattr(arguments,'epoch_retention','all')=='selected-and-last':
             from sharpness_aware import prune_epoch_archives
@@ -1895,6 +1978,14 @@ def main() -> None:
             "trainedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "algorithm": "supervised-sequence-classification",
             "backbone": arguments.backbone,
+            "languages": arguments.languages,
+            "maxSequenceLength": arguments.max_length,
+            "taxonomySHA256": file_sha256(repo_root / "packages/taxonomy/taxonomy.json"),
+            "trainingParameters": {
+                "boundaryLossWeight": arguments.boundary_loss_weight,
+                "selectedLabelLossWeight": arguments.selected_label_loss_weight,
+                "trainLabelRows": arguments.train_label_rows,
+            },
             "validationAccuracy": accuracy,
             "validationCount": len(validation_rows),
             "testAccuracy": test_accuracy,

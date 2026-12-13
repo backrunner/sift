@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -47,9 +48,9 @@ PLACEHOLDER_PATTERN = re.compile(
 ANY_PLACEHOLDER_PATTERN = re.compile(r"\{\{[^{}\n]{1,64}\}\}")
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--input", type=Path, required=True, help="carrier text/label NDJSON (labels unused)")
+    parser.add_argument("--input", type=Path, default=None, help="carrier text/label NDJSON (labels unused; required unless --export-from-checkpoint)")
     parser.add_argument("--out", type=Path, default=None, help="output directory (default build/pii-model)")
     parser.add_argument("--backbone", default=DEFAULT_BACKBONE, help="WordPiece token-classification backbone")
     parser.add_argument("--model-name", default="SiftPIIDetector")
@@ -73,6 +74,20 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--no-prune-vocab", dest="prune_vocab", action="store_false")
     parser.add_argument("--quantize", choices=["fp16", "int8"], default="int8")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    parser.add_argument(
+        "--amp",
+        choices=["off", "auto", "bf16", "fp16"],
+        default="off",
+        help="CUDA mixed precision (auto selects bf16 on Ampere+ or fp16 on T4; off keeps FP32)",
+    )
+    parser.add_argument("--save-checkpoint", default="off", help="'auto' = <out>/checkpoint, 'off' disables saving (auto-enabled with --skip-export)")
+    parser.add_argument("--skip-export", action="store_true", help="skip Core ML export and save checkpoint + metadata for offline export on macOS")
+    parser.add_argument(
+        "--export-from-checkpoint",
+        type=Path,
+        default=None,
+        help="export Core ML artifacts from a previously saved checkpoint directory (with pii-checkpoint-metadata.json)",
+    )
     parser.add_argument("--install-ios", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--minimum-pii-f1", type=float, default=0.90)
@@ -87,7 +102,14 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--inference-threshold", type=float, default=0.85)
     parser.add_argument("--minimum-redaction-f1", type=float, default=0.90)
     parser.add_argument("--maximum-redaction-clean-fpr", type=float, default=0.02)
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.export_from_checkpoint is None and args.input is None:
+        parser.error("--input is required unless --export-from-checkpoint is provided")
+    if args.export_from_checkpoint is not None and args.skip_export:
+        parser.error("--export-from-checkpoint cannot combine with --skip-export")
+    if args.skip_export and args.install_ios:
+        parser.error("--skip-export cannot combine with --install-ios")
+    return args
 
 
 def locate_repo_root() -> Path:
@@ -111,6 +133,28 @@ def select_device(requested: str) -> str:
     if requested != "auto":
         return requested
     return "cuda" if cuda else ("mps" if mps else "cpu")
+
+
+def resolve_amp_config(requested: str, device: str):
+    import torch
+
+    if requested == "off":
+        return "off", None, False
+    is_cuda = str(device).split(":")[0] == "cuda"
+    if not is_cuda:
+        if requested == "auto":
+            return "off", None, False
+        raise SystemExit(f"error: --amp {requested} requires a CUDA device (active device: {device})")
+    bf16_supported = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+    if requested == "auto":
+        return ("bf16", torch.bfloat16, False) if bf16_supported else ("fp16", torch.float16, True)
+    if requested == "bf16":
+        if not bf16_supported:
+            raise SystemExit("error: --amp bf16 requested on a GPU without bfloat16 support")
+        return "bf16", torch.bfloat16, False
+    if requested == "fp16":
+        return "fp16", torch.float16, True
+    raise SystemExit(f"error: unsupported --amp mode: {requested}")
 
 
 # --- Synthetic PII corpus ------------------------------------------------------
@@ -676,19 +720,216 @@ def normalize_package_permissions(path: Path) -> None:
         item.chmod(item.stat().st_mode | required)
 
 
+def enforce_pii_install_gate(
+    *,
+    pii_f1: float,
+    effective_clean_fpr: float,
+    redaction_f1: float,
+    redaction_clean_fpr: float,
+    arguments: argparse.Namespace,
+) -> None:
+    redaction_passed = (
+        redaction_f1 >= arguments.minimum_redaction_f1
+        and redaction_clean_fpr <= arguments.maximum_redaction_clean_fpr
+    )
+    if (
+        pii_f1 < arguments.minimum_pii_f1
+        or effective_clean_fpr > arguments.maximum_clean_fpr
+        or not redaction_passed
+    ):
+        raise SystemExit(
+            "error: refusing --install-ios because PII quality gate failed: "
+            f"F1 {pii_f1:.4f} (minimum {arguments.minimum_pii_f1:.4f}), "
+            f"clean FPR {effective_clean_fpr:.4f} (maximum {arguments.maximum_clean_fpr:.4f}), "
+            f"contextual regression F1 {redaction_f1:.4f} "
+            f"(minimum {arguments.minimum_redaction_f1:.4f}), "
+            f"contextual clean FPR {redaction_clean_fpr:.4f} "
+            f"(maximum {arguments.maximum_redaction_clean_fpr:.4f})"
+        )
+
+
+def export_pii_coreml(
+    model,
+    tokens: list[str],
+    *,
+    out: Path,
+    model_name: str,
+    version: str,
+    backbone: str,
+    max_length: int,
+    do_lower_case: bool,
+    quantize: str,
+    trained_at: str,
+    redaction_training: dict[str, Any],
+    evaluation: dict[str, Any],
+    install_ios: bool,
+    repo_root: Path,
+) -> dict[str, Any]:
+    import coremltools as ct
+    import numpy as np
+    import torch
+
+    class LogitsWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, input_ids, attention_mask):
+            return self.inner(input_ids=input_ids.to(torch.long), attention_mask=attention_mask.to(torch.long)).logits
+
+    model.to("cpu").eval()
+    example_input = torch.ones((1, max_length), dtype=torch.int32)
+    traced = torch.jit.trace(LogitsWrapper(model).eval(), (example_input, example_input))
+    mlmodel = ct.convert(
+        traced,
+        inputs=[
+            ct.TensorType(name="input_ids", shape=(1, max_length), dtype=np.int32),
+            ct.TensorType(name="attention_mask", shape=(1, max_length), dtype=np.int32),
+        ],
+        compute_precision=ct.precision.FLOAT16,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.iOS17,
+    )
+    if quantize == "int8":
+        from coremltools.optimize.coreml import OpLinearQuantizerConfig, OptimizationConfig, linear_quantize_weights
+
+        mlmodel = linear_quantize_weights(
+            mlmodel,
+            config=OptimizationConfig(global_config=OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8")),
+        )
+
+    out.mkdir(parents=True, exist_ok=True)
+    package_path = out / f"{model_name}.mlpackage"
+    if package_path.exists():
+        shutil.rmtree(package_path)
+    mlmodel.save(str(package_path))
+    normalize_package_permissions(package_path)
+
+    vocab_path = out / f"{model_name}.vocab.txt"
+    vocab_path.write_text("\n".join(tokens) + "\n", encoding="utf-8")
+
+    manifest = {
+        "version": version,
+        "trainedAt": trained_at,
+        "algorithm": "token-classification-pii",
+        "backbone": backbone,
+        "languages": ["zh", "en", "ja", "multi"],
+        "labels": TAGS,
+        "maxSequenceLength": max_length,
+        "doLowerCase": do_lower_case,
+        "vocabularyArtifact": vocab_path.name,
+        "modelArtifact": package_path.name,
+        "sha256": directory_sha256(package_path),
+        "taxonomyHash": None,
+        "redactionTraining": redaction_training,
+        "evaluation": evaluation,
+    }
+    manifest_path = out / f"{model_name}.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    print(f"model: {package_path}")
+    print(f"vocab: {vocab_path} ({len(tokens)} tokens)")
+    print(f"manifest: {manifest_path}")
+
+    if install_ios:
+        generated = repo_root / "apps/ios/GeneratedModels"
+        generated.mkdir(parents=True, exist_ok=True)
+        installed = generated / package_path.name
+        if installed.exists():
+            shutil.rmtree(installed)
+        shutil.copytree(package_path, installed)
+        shutil.copy2(vocab_path, generated / vocab_path.name)
+        shutil.copy2(manifest_path, generated / manifest_path.name)
+        print(f"installed: {generated}")
+    return manifest
+
+
+def export_from_saved_checkpoint(arguments: argparse.Namespace, repo_root: Path, out: Path) -> dict[str, Any]:
+    checkpoint_dir = arguments.export_from_checkpoint.expanduser().resolve()
+    if not checkpoint_dir.is_dir():
+        raise SystemExit(f"error: PII checkpoint directory does not exist: {checkpoint_dir}")
+    metadata_path = checkpoint_dir / "pii-checkpoint-metadata.json"
+    if not metadata_path.is_file():
+        metadata_path = checkpoint_dir.parent / "pii-checkpoint-metadata.json"
+    if not metadata_path.is_file():
+        raise SystemExit(
+            f"error: missing pii-checkpoint-metadata.json in {checkpoint_dir} or {checkpoint_dir.parent}"
+        )
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    tokens = list(metadata.get("tokens") or [])
+    if not tokens:
+        raise SystemExit(f"error: pii-checkpoint-metadata.json has empty tokens list: {metadata_path}")
+    evaluation = dict(metadata.get("evaluation") or {})
+    redaction_metrics = dict(evaluation.get("redactionRegression") or {})
+    if arguments.install_ios:
+        enforce_pii_install_gate(
+            pii_f1=float(evaluation.get("piiMicroF1", 0.0)),
+            effective_clean_fpr=max(
+                float(evaluation.get("cleanSentenceFalsePositiveRate", 1.0)),
+                float(evaluation.get("cleanRegressionFalsePositiveRate", 1.0)),
+            ),
+            redaction_f1=float(redaction_metrics.get("piiMicroF1", 0.0)),
+            redaction_clean_fpr=float(redaction_metrics.get("cleanSentenceFalsePositiveRate", 1.0)),
+            arguments=arguments,
+        )
+
+    from transformers import AutoModelForTokenClassification
+
+    model = AutoModelForTokenClassification.from_pretrained(checkpoint_dir, local_files_only=True)
+    if int(model.config.vocab_size) != len(tokens):
+        raise SystemExit(
+            f"error: checkpoint vocab_size ({model.config.vocab_size}) does not match metadata tokens ({len(tokens)})"
+        )
+    version = arguments.version if arguments.version != "pii-0.1" else str(metadata.get("version") or arguments.version)
+    return export_pii_coreml(
+        model,
+        tokens,
+        out=out,
+        model_name=arguments.model_name,
+        version=version,
+        backbone=str(metadata.get("backbone") or arguments.backbone),
+        max_length=int(metadata.get("maxSequenceLength") or arguments.max_length),
+        do_lower_case=bool(metadata.get("doLowerCase", False)),
+        quantize=arguments.quantize,
+        trained_at=str(
+            metadata.get("trainedAt")
+            or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        ),
+        redaction_training=dict(metadata.get("redactionTraining") or {}),
+        evaluation=evaluation,
+        install_ios=arguments.install_ios,
+        repo_root=repo_root,
+    )
+
+
 def main() -> None:
     arguments = parse_arguments()
     repo_root = locate_repo_root()
     out = arguments.out.expanduser().resolve() if arguments.out else repo_root / "build/pii-model"
+    if arguments.export_from_checkpoint is not None:
+        export_from_saved_checkpoint(arguments, repo_root, out)
+        return
     rng = random.Random(arguments.seed)
 
-    import numpy as np
     import torch
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
     torch.manual_seed(arguments.seed)
     device = select_device(arguments.device)
     print(f"device: {device}")
+    amp_name, amp_dtype, use_scaler = resolve_amp_config(arguments.amp, device)
+    scaler = None
+    if use_scaler:
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+            scaler = torch.amp.GradScaler("cuda", enabled=True)
+        else:
+            scaler = torch.cuda.amp.GradScaler(enabled=True)
+    if amp_dtype is not None and str(device).split(":")[0] == "cuda":
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+        print(f"mixed precision: {amp_name} (grad_scaler={use_scaler})")
 
     tokenizer = AutoTokenizer.from_pretrained(arguments.backbone, use_fast=True)
     backend = getattr(tokenizer, "backend_tokenizer", None)
@@ -749,15 +990,26 @@ def main() -> None:
         running = 0.0
         for step in range(steps_per_epoch):
             batch = permutation[step * arguments.batch_size : (step + 1) * arguments.batch_size]
-            optimizer.zero_grad()
-            output = model(
-                input_ids=ids[batch].to(device),
-                attention_mask=masks[batch].to(device),
-                labels=labels[batch].to(device),
+            optimizer.zero_grad(set_to_none=True)
+            ctx = (
+                torch.amp.autocast(device_type=str(device).split(":")[0], dtype=amp_dtype)
+                if amp_dtype is not None
+                else contextlib.nullcontext()
             )
-            output.loss.backward()
-            optimizer.step()
-            running += float(output.loss)
+            with ctx:
+                output = model(
+                    input_ids=ids[batch].to(device),
+                    attention_mask=masks[batch].to(device),
+                    labels=labels[batch].to(device),
+                )
+            if scaler is not None:
+                scaler.scale(output.loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                output.loss.backward()
+                optimizer.step()
+            running += float(output.loss.detach().float().cpu())
             if (step + 1) % 50 == 0:
                 print(f"epoch {epoch + 1} step {step + 1}/{steps_per_epoch} loss {running / (step + 1):.4f}")
         print(f"epoch {epoch + 1} mean loss {running / steps_per_epoch:.4f}")
@@ -887,22 +1139,16 @@ def main() -> None:
         ),
     }, indent=2) + "\n", encoding="utf-8")
     print(f"quality report: {quality_report_path}")
-    if arguments.install_ios and (
-        pii_f1 < arguments.minimum_pii_f1
-        or effective_clean_fpr > arguments.maximum_clean_fpr
-        or not redaction_regression_passed
-    ):
-        raise SystemExit(
-            "error: refusing --install-ios because PII quality gate failed: "
-            f"F1 {pii_f1:.4f} (minimum {arguments.minimum_pii_f1:.4f}), "
-            f"clean FPR {effective_clean_fpr:.4f} (maximum {arguments.maximum_clean_fpr:.4f}), "
-            f"contextual regression F1 {redaction_f1:.4f} "
-            f"(minimum {arguments.minimum_redaction_f1:.4f}), "
-            f"contextual clean FPR {redaction_clean_fpr:.4f} "
-            f"(maximum {arguments.maximum_redaction_clean_fpr:.4f})"
+    if arguments.install_ios:
+        enforce_pii_install_gate(
+            pii_f1=pii_f1,
+            effective_clean_fpr=effective_clean_fpr,
+            redaction_f1=redaction_f1,
+            redaction_clean_fpr=redaction_clean_fpr,
+            arguments=arguments,
         )
 
-    # Export (CPU-only from here).
+    # Prune and prepare CPU weights for checkpoint save and/or Core ML export.
     model.to("cpu").eval()
     if arguments.prune_vocab:
         tokens = prune_vocabulary(model, tokenizer, [example["text"] for example in train_examples])
@@ -910,96 +1156,75 @@ def main() -> None:
         vocab = tokenizer.get_vocab()
         tokens = [token for token, _ in sorted(vocab.items(), key=lambda item: item[1])]
 
-    class LogitsWrapper(torch.nn.Module):
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
-
-        def forward(self, input_ids, attention_mask):
-            return self.inner(input_ids=input_ids.to(torch.long), attention_mask=attention_mask.to(torch.long)).logits
-
-    import coremltools as ct
-
-    example_input = torch.ones((1, arguments.max_length), dtype=torch.int32)
-    traced = torch.jit.trace(LogitsWrapper(model).eval(), (example_input, example_input))
-    mlmodel = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="input_ids", shape=(1, arguments.max_length), dtype=np.int32),
-            ct.TensorType(name="attention_mask", shape=(1, arguments.max_length), dtype=np.int32),
-        ],
-        compute_precision=ct.precision.FLOAT16,
-        convert_to="mlprogram",
-        minimum_deployment_target=ct.target.iOS17,
-    )
-    if arguments.quantize == "int8":
-        from coremltools.optimize.coreml import OpLinearQuantizerConfig, OptimizationConfig, linear_quantize_weights
-
-        mlmodel = linear_quantize_weights(
-            mlmodel,
-            config=OptimizationConfig(global_config=OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8")),
-        )
-
-    out.mkdir(parents=True, exist_ok=True)
-    package_path = out / f"{arguments.model_name}.mlpackage"
-    if package_path.exists():
-        shutil.rmtree(package_path)
-    mlmodel.save(str(package_path))
-    normalize_package_permissions(package_path)
-
-    vocab_path = out / f"{arguments.model_name}.vocab.txt"
-    vocab_path.write_text("\n".join(tokens) + "\n", encoding="utf-8")
-
-    manifest = {
-        "version": arguments.version,
-        "trainedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-        "algorithm": "token-classification-pii",
-        "backbone": arguments.backbone,
-        "languages": ["zh", "en", "ja", "multi"],
-        "labels": TAGS,
-        "maxSequenceLength": arguments.max_length,
-        "doLowerCase": bool(getattr(tokenizer, "do_lower_case", False)),
-        "vocabularyArtifact": vocab_path.name,
-        "modelArtifact": package_path.name,
-        "sha256": directory_sha256(package_path),
-        "taxonomyHash": None,
-        "redactionTraining": {
-            "contextualSyntheticCount": len(contextual_examples),
-            "fixedRegressionTrainCount": len(redaction_train),
-            "fixedRegressionRepeat": arguments.redaction_regression_repeat,
-            "placeholderMarkersAllowed": False,
-        },
-        "evaluation": {
-            "count": len(eval_examples),
-            "piiMicroPrecision": precision,
-            "piiMicroRecall": recall,
-            "piiMicroF1": pii_f1,
-            "cleanSentenceFalsePositiveRate": clean_fpr,
-            "cleanSentenceCount": clean_sentence_count,
-            "cleanRegressionFalsePositiveRate": clean_test_fpr,
-            "cleanRegressionCount": len(clean_test_examples),
-            "redactionRegression": redaction_metrics,
-            "redactionRegressionPassed": redaction_regression_passed,
-            "inferenceThreshold": arguments.inference_threshold,
-        },
+    trained_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    redaction_training = {
+        "contextualSyntheticCount": len(contextual_examples),
+        "fixedRegressionTrainCount": len(redaction_train),
+        "fixedRegressionRepeat": arguments.redaction_regression_repeat,
+        "placeholderMarkersAllowed": False,
     }
-    manifest_path = out / f"{arguments.model_name}.manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    evaluation = {
+        "count": len(eval_examples),
+        "piiMicroPrecision": precision,
+        "piiMicroRecall": recall,
+        "piiMicroF1": pii_f1,
+        "cleanSentenceFalsePositiveRate": clean_fpr,
+        "cleanSentenceCount": clean_sentence_count,
+        "cleanRegressionFalsePositiveRate": clean_test_fpr,
+        "cleanRegressionCount": len(clean_test_examples),
+        "redactionRegression": redaction_metrics,
+        "redactionRegressionPassed": redaction_regression_passed,
+        "inferenceThreshold": arguments.inference_threshold,
+    }
 
-    print(f"model: {package_path}")
-    print(f"vocab: {vocab_path} ({len(tokens)} tokens)")
-    print(f"manifest: {manifest_path}")
+    save_mode = "auto" if (arguments.skip_export and arguments.save_checkpoint == "off") else arguments.save_checkpoint
+    if save_mode != "off":
+        checkpoint_dir = out / "checkpoint" if save_mode == "auto" else Path(save_mode).expanduser().resolve()
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(checkpoint_dir)
+        metadata = {
+            "schemaVersion": 1,
+            "version": arguments.version,
+            "trainedAt": trained_at,
+            "backbone": arguments.backbone,
+            "maxSequenceLength": arguments.max_length,
+            "doLowerCase": bool(getattr(tokenizer, "do_lower_case", False)),
+            "labels": TAGS,
+            "tokens": tokens,
+            "mixedPrecision": amp_name,
+            "redactionTraining": redaction_training,
+            "evaluation": evaluation,
+            "passed": (
+                pii_f1 >= arguments.minimum_pii_f1
+                and effective_clean_fpr <= arguments.maximum_clean_fpr
+                and redaction_regression_passed
+            ),
+        }
+        metadata_path = checkpoint_dir / "pii-checkpoint-metadata.json"
+        metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"checkpoint: {checkpoint_dir}")
+        print(f"metadata: {metadata_path}")
 
-    if arguments.install_ios:
-        generated = repo_root / "apps/ios/GeneratedModels"
-        generated.mkdir(parents=True, exist_ok=True)
-        installed = generated / package_path.name
-        if installed.exists():
-            shutil.rmtree(installed)
-        shutil.copytree(package_path, installed)
-        shutil.copy2(vocab_path, generated / vocab_path.name)
-        shutil.copy2(manifest_path, generated / manifest_path.name)
-        print(f"installed: {generated}")
+    if arguments.skip_export:
+        print("export skipped")
+        return
+
+    export_pii_coreml(
+        model,
+        tokens,
+        out=out,
+        model_name=arguments.model_name,
+        version=arguments.version,
+        backbone=arguments.backbone,
+        max_length=arguments.max_length,
+        do_lower_case=bool(getattr(tokenizer, "do_lower_case", False)),
+        quantize=arguments.quantize,
+        trained_at=trained_at,
+        redaction_training=redaction_training,
+        evaluation=evaluation,
+        install_ios=arguments.install_ios,
+        repo_root=repo_root,
+    )
 
 
 if __name__ == "__main__":
