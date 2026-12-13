@@ -1,0 +1,6 @@
+# Optional Core ML export dependency for Google Colab.
+#
+# Most users should skip Core ML export on Colab (the default) and run
+# `pnpm pipeline -- export-transformer` / `export-pii` on macOS after
+# `colab-import`. Install this file only when passing `--export-coreml`.
+coremltools>=9.0,<10

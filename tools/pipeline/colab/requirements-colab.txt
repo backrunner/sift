@@ -1,0 +1,13 @@
+# Sift Google Colab training dependencies (PyTorch-preserving).
+#
+# Deliberately omits `torch` so Google Colab's preinstalled CUDA PyTorch wheel
+# is never overwritten or downgraded. Install with:
+#   python3 tools/pipeline/colab/setup_colab.py
+#
+# ModernBERT (jhu-clsp/mmBERT-small) requires transformers>=4.48.
+transformers>=4.48,<4.50
+sentence-transformers>=3.0,<4
+datasets>=2.20,<4
+accelerate>=1.0,<2
+scikit-learn>=1.4,<1.6
+safetensors>=0.4
